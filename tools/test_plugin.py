@@ -150,7 +150,10 @@ def _stub_jen_plugin_api():
     jen_pkg = types.ModuleType("jen")
     plugin_api = types.ModuleType("jen.plugin_api")
     plugin_api.register_alert_type = register_alert_type
-    plugin_api.ACTIVE_LEASE4 = "state = 0 AND expire > NOW()"
+    plugin_api.leases4 = list
+    plugin_api.leases4_of_subnet = lambda subnet_id: []
+    plugin_api.leases4_of_mac = lambda mac: []
+    plugin_api.reservations4 = list
     plugin_api.register_periodic = register_periodic
     plugin_api.register_row_action = lambda *a, **k: calls["row_actions"].append(a)
     plugin_api.register_search_provider = lambda *a, **k: calls["search"].append(a)
@@ -754,67 +757,28 @@ def main():
     p.current_user.role = "admin"
 
     # ── 1.6.3: global reservations, unexpired leases, conflicts as set arithmetic ─
-    class KeaDB:
-        def __init__(self, leases, hosts):
-            self.leases, self.hosts, self.sql, self.last = leases, hosts, [], ""
+    kea_calls = []
+    kea_leases = [{"ip": "10.5.0.30", "hostname": "lap", "mac_hex": "AABBCCDDEE01", "subnet_id": 5}]
+    kea_hosts = [
+        {"ip": "10.5.0.9", "hostname": "own", "ident_hex": "AABBCCDDEE02", "ident_type": 0, "subnet_id": 5},
+        {"ip": "10.5.0.10", "hostname": "glob-in", "ident_hex": "AABBCCDDEE03", "ident_type": 0, "subnet_id": None},
+        {"ip": "10.5.0.11", "hostname": "glob-zero", "ident_hex": "AABBCCDDEE04", "ident_type": 0, "subnet_id": None},
+        {"ip": "10.99.0.1", "hostname": "glob-out", "ident_hex": "AABBCCDDEE05", "ident_type": 0, "subnet_id": None},
+        # (c) rows the SQL dropped: another subnet's own reservation, and one that names no address
+        {"ip": "10.6.0.9", "hostname": "elsewhere", "ident_hex": "AABBCCDDEE06", "ident_type": 0, "subnet_id": 6},
+        {"ip": "", "hostname": "noaddr", "ident_hex": "AABBCCDDEE07", "ident_type": 0, "subnet_id": 5},
+    ]
 
-        def cursor(self):
-            return self
+    def _fake_leases_of_subnet(sid):
+        kea_calls.append(("leases", sid))
+        return kea_leases
 
-        def __enter__(self):
-            return self
+    def _fake_reservations():
+        kea_calls.append(("reservations",))
+        return kea_hosts
 
-        def __exit__(self, *a):
-            return False
-
-        def execute(self, sql, params=()):
-            self.last = " ".join(sql.split())
-            self.sql.append(self.last)
-
-        def fetchall(self):
-            return self.leases if "FROM lease4" in self.last else self.hosts
-
-        def close(self):
-            pass
-
-    kdb = KeaDB(
-        [{"ip": "10.5.0.30", "hostname": "lap", "mac_hex": "AABBCCDDEE01"}],
-        [
-            {
-                "ip": "10.5.0.9",
-                "hostname": "own",
-                "ident_hex": "AABBCCDDEE02",
-                "ident_type": 0,
-                "host_id": 1,
-                "host_subnet_id": 5,
-            },
-            {
-                "ip": "10.5.0.10",
-                "hostname": "glob-in",
-                "ident_hex": "AABBCCDDEE03",
-                "ident_type": 0,
-                "host_id": 2,
-                "host_subnet_id": None,
-            },
-            {
-                "ip": "10.5.0.11",
-                "hostname": "glob-zero",
-                "ident_hex": "AABBCCDDEE04",
-                "ident_type": 0,
-                "host_id": 3,
-                "host_subnet_id": 0,
-            },
-            {
-                "ip": "10.99.0.1",
-                "hostname": "glob-out",
-                "ident_hex": "AABBCCDDEE05",
-                "ident_type": 0,
-                "host_id": 4,
-                "host_subnet_id": None,
-            },
-        ],
-    )
-    p._kea_db = lambda: kdb
+    p._leases4_of_subnet = _fake_leases_of_subnet
+    p._reservations4 = _fake_reservations
     real_load = _real_load_kea_sets
     leases_out, res_out = real_load(5, "10.5.0.0/24")
     check(
@@ -822,9 +786,12 @@ def main():
         f"_load_kea_sets: global reservations inside the subnet count, one outside it does not (got {sorted(res_out)})",
     )
     check(
-        any("state = 0 AND expire > NOW()" in s for s in kdb.sql)
-        and any("dhcp4_subnet_id IS NULL" in s for s in kdb.sql),
-        "_load_kea_sets: a lease must be unexpired, and the reservation query includes subnet-less hosts",
+        ("leases", 5) in kea_calls and ("reservations",) in kea_calls,
+        "_load_kea_sets: the subnet's leases and every reservation are asked of Jen",
+    )
+    check(
+        "10.6.0.9" not in res_out and "" not in res_out and res_out["10.5.0.9"]["host_id"] is None,
+        "_load_kea_sets (c): another subnet's reservation and an address-less one are dropped; host_id is None",
     )
     check(list(leases_out) == ["10.5.0.30"], "_load_kea_sets: the subnet's own lease is returned")
     check(
@@ -1262,34 +1229,25 @@ def main():
     src = pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8")
     check("state=0" not in src and "state = 0" not in src, "the plugin never spells the current-lease predicate itself")
 
-    class _KeaDB:
-        def __init__(self):
-            self.sql = []
-
-        def cursor(self):
-            return self
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def execute(self, sql, params=()):
-            self.sql.append(" ".join(sql.split()))
-
-        def fetchall(self):
-            return []
-
-        def close(self):
-            pass
-
-    kea_db = _KeaDB()
-    q._kea_db = lambda: kea_db
-    q._load_kea_sets(1, "10.0.0.0/24")
+    for banned in ("lease4", "FROM hosts", "get_kea_db", "ACTIVE_LEASE4"):
+        check(banned not in src, f"the plugin source holds no read of Kea's tables of its own ({banned!r} is absent)")
+    seen = []
+    q._leases4_of_subnet = lambda sid: (
+        seen.append(("leases", sid))
+        or [
+            {"ip": "10.0.0.5", "hostname": "h", "mac_hex": "AABBCCDDEE01", "subnet_id": 1},
+            {"ip": "", "hostname": "x", "mac_hex": "", "subnet_id": 1},
+        ]
+    )
+    q._reservations4 = lambda: seen.append(("res",)) or []
+    got_leases, _ = q._load_kea_sets(1, "10.0.0.0/24")
     check(
-        any("FROM lease4" in s and "state = 0 AND expire > NOW()" in s for s in kea_db.sql),
-        f"_load_kea_sets: the lease query asks for a current lease (got {kea_db.sql[:1]})",
+        seen == [("leases", 1), ("res",)] and list(got_leases) == ["10.0.0.5"],
+        f"_load_kea_sets (c): the lease read is the subnet's, a lease with no address is dropped (got {seen})",
+    )
+    check(
+        got_leases["10.0.0.5"]["mac"] == "aa:bb:cc:dd:ee:01",
+        "_load_kea_sets: a lease's mac_hex is formatted as a MAC",
     )
 
     # ── 1.7.2: every row that names a client carries Jen's Investigate macro; the bar widths are defined once ──
@@ -1878,10 +1836,10 @@ def main():
     s = load_plugin()
     _stub_jen_plugin_api()
 
-    def _kea_away():
+    def _kea_away(*a):
         raise RuntimeError(2013, "Lost connection to MySQL server during query")
 
-    s._kea_db = _kea_away
+    s._leases4_of_subnet = s._reservations4 = _kea_away
     check(
         s._load_kea_sets(5, "10.5.0.0/24") == ({}, {}),
         "_load_kea_sets: a page still gets two empty dicts from a read that failed",
@@ -1894,6 +1852,20 @@ def main():
     check(
         raised == "Kea's leases and reservations",
         f"_load_kea_sets: a caller that decides gets _LookupFailed (got {raised!r})",
+    )
+    s._leases4_of_subnet = lambda sid: []
+    check(
+        s._load_kea_sets(5, "10.5.0.0/24") == ({}, {}),
+        "_load_kea_sets (b): the reservation read raising alone also gives two empty dicts",
+    )
+    try:
+        s._load_kea_sets(5, "10.5.0.0/24", strict=True)
+        raised2 = None
+    except s._LookupFailed as e:
+        raised2 = str(e)
+    check(
+        raised2 == "Kea's leases and reservations",
+        f"_load_kea_sets (b): the reservation read raising alone is _LookupFailed under strict (got {raised2!r})",
     )
     s._jen_db = _kea_away
     check(s._load_entries("kea", 5) == {}, "_load_entries: a page still gets an empty dict from a read that failed")
@@ -2045,7 +2017,7 @@ def main():
     r.current_user.role = "admin"
     r._check_access = lambda kind, sid, notify=True: {"name": "lan", "cidr": "10.5.0.0/24"}
     r._subnet_ctx = lambda kind, sid, subnet: {"pools": [], "infrastructure": {}, "gateways": [], "dns": []}
-    r._kea_db = _kea_away
+    r._leases4_of_subnet = r._reservations4 = _kea_away
     r._jen_db = lambda: writes
     r.request = types.SimpleNamespace(form={"ip": "10.5.0.30", "label": "x", "ipam_status": "static"}, args={})
     r.save_entry("kea", 5)
@@ -2259,7 +2231,7 @@ def main():
     def _wrote(db):
         return [st for st in db.statements if st[0] in ("INSERT", "UPDATE", "DELETE")]
 
-    b._kea_db = _kea_away
+    b._leases4_of_subnet = b._reservations4 = _kea_away
     for loader, args, want in (
         (b._load_kea_sets, (5, "10.5.0.0/24"), ("kea", "Kea's leases and reservations")),
         (b._load_entries, ("kea", 5), ("entries", "IPAM's own entries")),
