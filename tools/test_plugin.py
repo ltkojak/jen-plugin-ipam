@@ -2670,7 +2670,7 @@ def main():
         "subnet.html (BI12): on a phone the card wraps a long name as before, and every width rule names screen",
     )
     check(
-        """{% set shown_name = entry.hostname if entry.status == 'infrastructure' else (entry.label or entry.hostname) %}"""
+        """{% set shown_name = entry.hostname if (entry.status == 'infrastructure' or entry.get('withheld')) else (entry.label or entry.hostname) %}"""
         in subnet_page
         and """<td class="ip-5e0faa" data-m="secondary">{% if shown_name %}<span class="ip-clip" title="{{ shown_name }}">{{ shown_name }}</span>{% else %}—{% endif %}</td>"""
         in subnet_page,
@@ -3274,7 +3274,7 @@ def main():
     manifest6 = json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
     versions6 = [m["version"] for m in manifest6["db_migrations"]]
     check(
-        manifest6["version"] == "1.10.0"
+        manifest6["version"] == "1.10.1"
         and manifest6["requires_jen"] == "7.4.0"
         and versions6 == list(range(1, 30))
         and not any(
@@ -3282,7 +3282,7 @@ def main():
             for m in manifest6["db_migrations"]
             if m["version"] >= 17
         ),
-        f"manifest: 1.10.0 needs Jen 7.4.0 (it imports the IPv6 names) and adds migrations 17 to 29, plain DDL (got {versions6[-1]})",
+        f"manifest: 1.10.1 needs Jen 7.4.0 (it imports the IPv6 names) and adds migrations 17 to 29, plain DDL (got {versions6[-1]})",
     )
     by_version6 = {m["version"]: m["sql"] for m in manifest6["db_migrations"]}
     check(
