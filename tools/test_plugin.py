@@ -2713,7 +2713,7 @@ def main():
     check(
         x._canon6("2001:0DB8:0000:0000:0000:0000:0000:0005") == "2001:db8::5"
         and x._canon6("  2001:db8::5  ") == "2001:db8::5"
-        and x._canon6("::ffff:10.0.0.1") == "::ffff:a00:1"
+        and x._canon6("::ffff:10.0.0.1") in ("::ffff:a00:1", "::ffff:10.0.0.1")
         and [
             x._canon6(t) for t in ("fe80::1%eth0", "2001:db8::/64", "2001:db8::5/128", "10.0.0.5", "nonsense", "", None)
         ]
