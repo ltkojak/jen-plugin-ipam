@@ -13,6 +13,7 @@ Run: `python3 tools/test_plugin.py` (exit 1 on the first failing check).
 import functools
 import importlib.util
 import ipaddress
+import json
 import os
 import pathlib
 import re
@@ -20,6 +21,18 @@ import sys
 import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class _Aborted(Exception):
+    """What the stub `flask.abort` raises (1.10.0: an IPv6 page is a 404 while IPv6 is off in Jen)."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _abort(code):
+    raise _Aborted(code)
 
 
 def _stub_modules():
@@ -51,6 +64,7 @@ def _stub_modules():
     flask.Response = _fake_response
     flask.stream_with_context = lambda gen: gen
     flask.request = None
+    flask.abort = _abort
     sys.modules["flask"] = flask
     fl = types.ModuleType("flask_login")
     fl.current_user = types.SimpleNamespace(username="tester", all_subnets=True, role="admin")
@@ -154,6 +168,16 @@ def _stub_jen_plugin_api():
     plugin_api.leases4_of_subnet = lambda subnet_id: []
     plugin_api.leases4_of_mac = lambda mac: []
     plugin_api.reservations4 = list
+    # 1.10.0 - the IPv6 names the plugin imports lazily; IPv6 is off unless a check turns it on
+    plugin_api.ipv6_enabled = lambda: False
+    plugin_api.leases6 = list
+    plugin_api.reservations6 = list
+    plugin_api.subnet6_map = dict
+    plugin_api.get_accessible_subnet6_map = dict
+    plugin_api.can_access_subnet6 = lambda subnet6_id: True
+    plugin_api.api_key_can_access_subnet6 = lambda key, subnet6_id, **kw: True
+    plugin_api.subnet6_context = lambda subnet6_id, dhcp6_cfg=None: None
+    plugin_api.dhcp6_config = lambda: None
     plugin_api.register_periodic = register_periodic
     plugin_api.register_row_action = lambda *a, **k: calls["row_actions"].append(a)
     plugin_api.register_search_provider = lambda *a, **k: calls["search"].append(a)
@@ -516,8 +540,8 @@ def main():
     # ── csv guard fallback ───────────────────────────────────────────────────
     src = pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8")
     check(
-        "def _safe_row" not in src and src.count("writer.writerow(safe_row(") == 3,
-        "CSV formula guard: the three CSV writers use jen.plugin_api's safe_row, with no local copy of it",
+        "def _safe_row" not in src and len(re.findall(r"writer\.writerow\(\s*safe_row\(", src)) == 5,
+        "CSV formula guard: the CSV writers use jen.plugin_api's safe_row (five calls since 1.10.0's IPv6 export), with no local copy of it",
     )
 
     # ── write gate (v1.5.2) — viewers can look at IPAM but not change it ────
@@ -1905,9 +1929,10 @@ def main():
             elif sql.startswith("INSERT INTO ipam_conflict_state"):
                 self.pending[self.next_id] = tuple(params)
                 self.next_id += 1
-            elif sql.startswith("SELECT id, ip, subnet_kind, subnet_id FROM ipam_conflict_state"):
+            elif sql.startswith("SELECT id, ip, subnet_kind, subnet_id, family FROM ipam_conflict_state"):
                 self._answer = [
-                    {"id": i, "ip": k[0], "subnet_kind": k[1], "subnet_id": k[2]} for i, k in self.pending.items()
+                    {"id": i, "ip": k[0], "subnet_kind": k[1], "subnet_id": k[2], "family": k[3]}
+                    for i, k in self.pending.items()
                 ]
             elif sql.startswith("DELETE FROM ipam_conflict_state"):
                 self.pending.pop(params[0], None)
@@ -1953,7 +1978,7 @@ def main():
     store = _Store()
     s._jen_db = lambda: store
     announced = []
-    s._announce_conflict = lambda sid, info, entry: announced.append((entry["ip"], list(store.events)))
+    s._announce_conflict = lambda sid, info, entry, family=4: announced.append((entry["ip"], list(store.events)))
     s._check_conflicts()
     check(
         sorted(ip for ip, _e in announced) == ["10.5.0.20", "10.6.0.9"] and len(store.rows) == 2,
@@ -2679,6 +2704,594 @@ def main():
     check(
         all(attr in mac_field for attr in ('autocapitalize="off"', 'autocomplete="off"', 'spellcheck="false"')),
         "subnet.html (C7): the MAC field does not capitalize, complete or spell-check, like Jen's own MAC fields",
+    )
+
+    # ── 1.10.0: an IPv6 subnet is a prefix, never a grid ─────────────────────────────────────────────────────────────────
+    x = load_plugin()
+    _stub_jen_plugin_api()
+    api6 = sys.modules["jen.plugin_api"]
+    check(
+        x._canon6("2001:0DB8:0000:0000:0000:0000:0000:0005") == "2001:db8::5"
+        and x._canon6("  2001:db8::5  ") == "2001:db8::5"
+        and x._canon6("::ffff:10.0.0.1") == "::ffff:a00:1"
+        and [
+            x._canon6(t) for t in ("fe80::1%eth0", "2001:db8::/64", "2001:db8::5/128", "10.0.0.5", "nonsense", "", None)
+        ]
+        == [None] * 7,
+        "_canon6: the one spelling an IPv6 address is stored and compared in; a zone, a prefix length and an IPv4 address are refused",
+    )
+    check(
+        x._normalize_duid("00:01:00:01:23:45:67:8A:AA:BB:CC:DD:EE:01") == "000100012345678aaabbccddee01"
+        and x._normalize_duid("00-03-00-01-AA-BB-CC-DD-EE-01") == "00030001aabbccddee01"
+        and x._normalize_duid("DUID:0003") == "0003"
+        and x._normalize_duid("  ") == ""
+        and x._normalize_duid(None) == ""
+        and [x._normalize_duid(t) for t in ("000", "zz", "duid:", ":", "00" * 131)] == [None] * 5
+        and x._normalize_duid("00" * 130) == "00" * 130,
+        "_normalize_duid: '' for none given, lower-case hex for a valid one however its bytes are separated, None for garbled or too long",
+    )
+    check(
+        x._duid_text("00030001aabb") == "00:03:00:01:aa:bb" and x._duid_text("") == "" and x._duid_text(None) == "",
+        "_duid_text: a DUID as the page prints it",
+    )
+    check(
+        [x._size_text(n) for n in (0, 1, 999_999, 1_000_000, 1 << 20, 1 << 64, (1 << 64) - 1, (1 << 64) + 1, 3 << 70)]
+        == ["0", "1", "999,999", "about 2^19", "2^20", "2^64", "about 2^63", "about 2^64", "about 2^71"],
+        f"_size_text: the number while it is short, a power of two when it is one, 'about 2^n' when it is not, never by counting (got {[x._size_text(n) for n in (0, 1, 999_999, 1_000_000, 1 << 20, 1 << 64, (1 << 64) - 1, (1 << 64) + 1, 3 << 70)]})",
+    )
+    NET6 = ipaddress.IPv6Network("2001:db8:1::/64")
+    POOL_FIRST, POOL_LAST = int(ipaddress.IPv6Address("2001:db8:1::100")), int(ipaddress.IPv6Address("2001:db8:1::1ff"))
+    PD_FIRST = int(ipaddress.IPv6Address("2001:db8:ff00::"))
+    CTX6 = {
+        "cidr": "2001:db8:1::/64",
+        "dns": ["2001:db8:1::53"],
+        "pools": [(POOL_FIRST, POOL_LAST, "2001:db8:1::100 - 2001:db8:1::1ff")],
+        "pd_pools": [
+            {
+                "prefix": "2001:db8:ff00::",
+                "prefix_len": 48,
+                "delegated_len": 56,
+                "first": PD_FIRST,
+                "last": PD_FIRST + (1 << 80) - 1,
+            }
+        ],
+        "infrastructure": {"2001:db8:1::53": "dns"},
+        "config_read": True,
+    }
+    check(
+        x._prefix_sizes(NET6, CTX6)
+        == {
+            "addresses": "2^64",
+            "pools": [{"text": "2001:db8:1::100 - 2001:db8:1::1ff", "size": "256"}],
+            "pd_pools": [{"text": "2001:db8:ff00::/48", "delegated_len": 56, "size": "256"}],
+        }
+        and x._prefix_sizes(NET6, x._bare_ctx6("2001:db8:1::/64"))
+        == {"addresses": "2^64", "pools": [], "pd_pools": []},
+        "_prefix_sizes: the size of the prefix, of each pool and of each prefix-delegation pool is arithmetic",
+    )
+    check(
+        x._in_pool6(CTX6, "2001:db8:1::100")
+        and x._in_pool6(CTX6, "2001:db8:1::1ff")
+        and not x._in_pool6(CTX6, "2001:db8:1::200")
+        and x._in_pool6(CTX6, "2001:db8:ff00:100::/56")
+        and not x._in_pool6(CTX6, "2001:db8:fe00::/56")
+        and not x._in_pool6(CTX6, "nonsense"),
+        "_in_pool6: an address inside an address pool, a prefix inside a prefix-delegation pool",
+    )
+
+    D1, D2 = "000100012345678aaabbccddee01", "00030001aabbccddee02"
+    lease_rows6 = [
+        {
+            "subnet_id": 10,
+            "address": "2001:0db8:0001::0100",
+            "lease_type": "IA_NA",
+            "prefix_len": 128,
+            "hostname": "laptop",
+            "duid_hex": D1.upper(),
+            "mac_hex": "aabbccddee01",
+        },
+        {
+            "subnet_id": 10,
+            "address": "2001:db8:ff00:100::",
+            "lease_type": "IA_PD",
+            "prefix_len": 56,
+            "hostname": "router",
+            "duid_hex": D2,
+            "mac_hex": "",
+        },
+        {
+            "subnet_id": 20,
+            "address": "2001:db8:2::5",
+            "lease_type": "IA_NA",
+            "prefix_len": 128,
+            "hostname": "elsewhere",
+            "duid_hex": D2,
+            "mac_hex": "",
+        },
+        {
+            "subnet_id": 10,
+            "address": "not an address",
+            "lease_type": "IA_NA",
+            "prefix_len": 128,
+            "hostname": "",
+            "duid_hex": "",
+            "mac_hex": "",
+        },
+    ]
+    res_rows6 = [
+        {
+            "subnet_id": 10,
+            "ident_hex": D2.upper(),
+            "ident_type": 1,
+            "hostname": "printer",
+            "addresses": ("2001:db8:1::20",),
+            "prefixes": ("2001:db8:fe00::/56",),
+        },
+        {
+            "subnet_id": 10,
+            "ident_hex": "AABBCCDDEE03",
+            "ident_type": 0,
+            "hostname": "by-mac",
+            "addresses": ("2001:db8:1::30",),
+            "prefixes": (),
+        },
+        {
+            "subnet_id": None,
+            "ident_hex": D1,
+            "ident_type": 1,
+            "hostname": "global-in",
+            "addresses": ("2001:db8:1::40", "2001:db8:9::40"),
+            "prefixes": ("2001:db8:fd00::/56",),
+        },
+        {
+            "subnet_id": 20,
+            "ident_hex": D1,
+            "ident_type": 1,
+            "hostname": "elsewhere",
+            "addresses": ("2001:db8:2::20",),
+            "prefixes": (),
+        },
+    ]
+    leases6, reservations6 = x._kea6_sets(10, NET6, lease_rows6, res_rows6)
+    check(
+        leases6
+        == {
+            "2001:db8:1::100": {
+                "hostname": "laptop",
+                "duid": D1,
+                "mac": "aa:bb:cc:dd:ee:01",
+                "lease_type": "IA_NA",
+                "prefix": False,
+            },
+            "2001:db8:ff00:100::/56": {
+                "hostname": "router",
+                "duid": D2,
+                "mac": "",
+                "lease_type": "IA_PD",
+                "prefix": True,
+            },
+        },
+        f"_kea6_sets: the subnet's own leases, keyed by the canonical address, a delegated prefix by prefix/length (got {leases6})",
+    )
+    check(
+        sorted(reservations6) == ["2001:db8:1::20", "2001:db8:1::30", "2001:db8:1::40", "2001:db8:fe00::/56"]
+        and reservations6["2001:db8:1::20"]
+        == {"hostname": "printer", "duid": D2, "mac": "", "lease_type": "", "prefix": False}
+        and reservations6["2001:db8:1::30"]["mac"] == "aa:bb:cc:dd:ee:03"
+        and reservations6["2001:db8:fe00::/56"]["prefix"] is True,
+        f"_kea6_sets: the subnet's reservations and a global one whose address lies in the prefix; a global prefix reservation belongs to no subnet (got {sorted(reservations6)})",
+    )
+
+    def _entry6(status="static", **kw):
+        row = {
+            "label": "",
+            "owner": "",
+            "notes": "",
+            "hostname": "",
+            "mac": "",
+            "duid": "",
+            "is_static": 1 if status == "static" else 0,
+            "entry_status": status,
+        }
+        row.update(kw)
+        return row
+
+    holder1 = {"hostname": "h", "duid": D1, "mac": "aa:bb:cc:dd:ee:01", "lease_type": "IA_NA"}
+    check(
+        x._same_client6(_entry6(duid=D1), holder1) is True
+        and x._same_client6(_entry6(mac="AA:BB:CC:DD:EE:01"), holder1) is True
+        and x._same_client6(_entry6(duid=D2), holder1) is False
+        and x._same_client6(_entry6(duid=D2, mac="aa:bb:cc:dd:ee:01"), holder1) is True
+        and x._same_client6(_entry6(), holder1) is None,
+        "_same_client6: the entry's DUID or its MAC is the holder's; an entry that names nobody answers None",
+    )
+    check(
+        [
+            x._conflict6(_entry6(duid=D2), holder1, None),
+            x._conflict6(_entry6(duid=D1), holder1, None),
+            x._conflict6(_entry6(duid=D2), None, holder1),
+            x._conflict6(_entry6(duid=D1), holder1, holder1),
+            x._conflict6(_entry6(), holder1, None),
+            x._conflict6(_entry6(), holder1, holder1),
+            x._conflict6(_entry6(), None, holder1),
+            x._conflict6(_entry6("available", duid=D2), holder1, None),
+            x._conflict6(None, holder1, None),
+            x._conflict6(_entry6("planned", duid=D2), holder1, None),
+        ]
+        == ["lease", "", "reservation", "", "lease", "", "", "", "", "lease"],
+        "_conflict6: an entry that names its client is in conflict with ANOTHER client's lease or reservation and with nothing its own client holds; one that names nobody keeps the IPv4 rule",
+    )
+    ip6 = "2001:db8:1::20"
+    check(
+        "is a Kea reservation" in x._designation_blocker6(ip6, "static", _entry6(), {}, {ip6: holder1}, None)
+        and x._designation_blocker6(ip6, "static", _entry6(duid=D1), {}, {ip6: holder1}, None) == ""
+        and "held by a DHCP lease"
+        in x._designation_blocker6(ip6, "planned", _entry6(duid=D2), {ip6: holder1}, {}, None)
+        and x._designation_blocker6(ip6, "static", _entry6(mac="aa:bb:cc:dd:ee:01"), {ip6: holder1}, {}, None) == ""
+        and x._designation_blocker6(ip6, "static", _entry6(), {ip6: holder1}, {}, _entry6("planned")) == ""
+        and x._designation_blocker6(ip6, "available", _entry6(), {ip6: holder1}, {ip6: holder1}, None) == ""
+        and x._designation_blocker6(ip6, "static", _entry6(), {}, {}, None) == "",
+        "_designation_blocker6: an address Kea reserves or leases cannot be newly marked static or planned, unless the entry names the client that holds it; one already designated stays editable",
+    )
+    entries6 = {
+        "2001:db8:1::100": _entry6(label="mine", duid=D2, hostname="wanted"),
+        "2001:db8:1::20": _entry6(label="printer entry", owner="ops", duid=D2),
+        "2001:db8:1::77": _entry6("planned", label="future", owner="net"),
+        "2001:db8:1::78": _entry6("available", label="a note", notes="n"),
+    }
+    prows = x._prefix_rows(leases6, reservations6, entries6, CTX6)
+    check(
+        [(r["ip"], r["kind"], r["status"]) for r in prows]
+        == [
+            ("2001:db8:1::20", "address", "reserved"),
+            ("2001:db8:1::30", "address", "reserved"),
+            ("2001:db8:1::40", "address", "reserved"),
+            ("2001:db8:1::53", "address", "infrastructure"),
+            ("2001:db8:1::77", "address", "planned"),
+            ("2001:db8:1::78", "address", "note"),
+            ("2001:db8:1::100", "address", "conflict"),
+            ("2001:db8:fe00::/56", "prefix", "reserved"),
+            ("2001:db8:ff00:100::/56", "prefix", "dynamic"),
+        ],
+        f"_prefix_rows: one row for each address or prefix somebody knows, addresses in order and then prefixes; never a row for an address nobody knows (got {[(r['ip'], r['status']) for r in prows]})",
+    )
+    by_ip6 = {r["ip"]: r for r in prows}
+    check(
+        by_ip6["2001:db8:1::100"]["held_by"] == "lease"
+        and by_ip6["2001:db8:1::100"]["hostname"] == "laptop"
+        and by_ip6["2001:db8:1::100"]["duid"] == D1
+        and by_ip6["2001:db8:1::100"]["who"] == "aa:bb:cc:dd:ee:01"
+        and by_ip6["2001:db8:1::100"]["label"] == "mine"
+        and by_ip6["2001:db8:1::100"]["in_pool"] is True,
+        f"_prefix_rows: a conflict row names the client that HOLDS the address, and keeps the entry's own label (got {by_ip6['2001:db8:1::100']})",
+    )
+    check(
+        by_ip6["2001:db8:1::53"]["label"] == "DNS server"
+        and by_ip6["2001:db8:1::20"]["label"] == "printer entry"
+        and by_ip6["2001:db8:1::20"]["duid_text"] == x._duid_text(D2)
+        and by_ip6["2001:db8:1::20"]["has_entry"] is True
+        and by_ip6["2001:db8:ff00:100::/56"]["in_pool"] is True
+        and by_ip6["2001:db8:fe00::/56"]["in_pool"] is False
+        and by_ip6["2001:db8:ff00:100::/56"]["lease_type"] == "IA_PD",
+        "_prefix_rows: a DNS server of the subnet's configuration is infrastructure, a reservation with its own client's entry is reserved, a delegated prefix says whether it is in a prefix-delegation pool",
+    )
+    counts6 = x._count_rows6(prows)
+    check(
+        counts6
+        == {
+            "reserved": 4,
+            "dynamic": 1,
+            "static": 0,
+            "planned": 1,
+            "conflict": 1,
+            "infrastructure": 1,
+            "note": 1,
+            "prefixes": 2,
+            "known": 9,
+        },
+        f"_count_rows6: rows of each status, the prefixes among them, and how many are known (got {counts6})",
+    )
+    check(
+        len(x._prefix_rows({}, {}, {}, x._bare_ctx6("2001:db8:1::/64"))) == 0,
+        "_prefix_rows: a /64 nobody knows anything in is an empty list, never the prefix",
+    )
+
+    def _found(query):
+        return [r["ip"] for r in prows if x._match6(r, query)]
+
+    check(
+        _found("2001:0DB8:0001:0000:0000:0000:0000:0100") == ["2001:db8:1::100"]
+        and _found("LAPTOP") == ["2001:db8:1::100"]
+        and _found("aa:bb:cc:dd:ee:03") == ["2001:db8:1::30"]
+        and _found("AABBCCDDEE03") == ["2001:db8:1::30"]
+        and _found(x._duid_text(D1)) == ["2001:db8:1::40", "2001:db8:1::100"]
+        and _found(D1[-8:]) == ["2001:db8:1::40", "2001:db8:1::100"]
+        and _found("ops") == ["2001:db8:1::20"]
+        and _found("no such thing") == []
+        and len(_found("")) == 9,
+        "_match6: a row answers by its address in any spelling, a fragment of the DUID with or without colons, the hostname, the MAC, the label or the owner",
+    )
+
+    # the import: the family of the subnet decides how the address column is read
+    check(
+        x._extract_ip6("2001:0DB8::5/64") == "2001:db8::5"
+        and x._extract_ip6("10.0.0.5") is None
+        and x._extract_ip6("") is None,
+        "_extract_ip6: a bare IPv6 address out of a cell, canonical; an IPv4 address is not one",
+    )
+    check(
+        x._wrong_family({"family": "6"}, "family", 4)
+        and x._wrong_family({"family": "4"}, "family", 6)
+        and not x._wrong_family({"family": "6"}, "family", 6)
+        and not x._wrong_family({"family": ""}, "family", 6)
+        and not x._wrong_family({"ip": "10.0.0.5"}, None, 6),
+        "_wrong_family: a row that SAYS it is of the family not being imported is left out; a file with no family column says nothing",
+    )
+    csv6 = [
+        {
+            "family": "6",
+            "ip": "2001:0db8:0001::0100",
+            "kind": "address",
+            "status": "static",
+            "label": "nas",
+            "duid": x._duid_text(D1),
+            "mac": "",
+            "owner": "ops",
+            "notes": "",
+            "hostname": "nas",
+        },
+        {
+            "family": "6",
+            "ip": "2001:db8:ff00:100::/56",
+            "kind": "prefix",
+            "status": "static",
+            "label": "a prefix",
+            "duid": "",
+            "mac": "",
+            "owner": "",
+            "notes": "",
+            "hostname": "",
+        },
+        {
+            "family": "4",
+            "ip": "2001:db8:1::101",
+            "kind": "address",
+            "status": "static",
+            "label": "says four",
+            "duid": "",
+            "mac": "",
+            "owner": "",
+            "notes": "",
+            "hostname": "",
+        },
+        {
+            "family": "6",
+            "ip": "2001:db8:1::102",
+            "kind": "address",
+            "status": "reserved",
+            "label": "derived",
+            "duid": "",
+            "mac": "",
+            "owner": "",
+            "notes": "",
+            "hostname": "",
+        },
+        {
+            "family": "6",
+            "ip": "10.0.0.5",
+            "kind": "address",
+            "status": "static",
+            "label": "an IPv4 address",
+            "duid": "",
+            "mac": "",
+            "owner": "",
+            "notes": "",
+            "hostname": "",
+        },
+        {
+            "family": "6",
+            "ip": "2001:db8:1::103",
+            "kind": "address",
+            "status": "note",
+            "label": "a note",
+            "duid": "",
+            "mac": "",
+            "owner": "",
+            "notes": "",
+            "hostname": "",
+        },
+    ]
+    parsed6, errors6 = x._parse_import_rows(csv6, list(csv6[0]), "jen", family=6)
+    check(
+        errors6 == []
+        and [(r["ip"], r["status"], r["label"], r["duid"]) for r in parsed6]
+        == [("2001:db8:1::100", "static", "nas", x._duid_text(D1)), ("2001:db8:1::103", "available", "a note", "")],
+        f"_parse_import_rows, family 6: the address column is read as IPv6 and a row carries its DUID; a prefix, a row of the IPv4 family, a derived status and an IPv4 address are left out (got {parsed6})",
+    )
+    parsed4, errors4 = x._parse_import_rows(
+        [
+            {"family": "6", "ip": "10.0.0.6", "status": "static", "label": "says six"},
+            {"family": "4", "ip": "10.0.0.5", "status": "static", "label": "nas"},
+            {"family": "", "ip": "10.0.0.7", "status": "planned", "label": "later"},
+        ],
+        ["family", "ip", "status", "label"],
+        "jen",
+    )
+    check(
+        errors4 == []
+        and [(r["ip"], r["status"]) for r in parsed4] == [("10.0.0.5", "static"), ("10.0.0.7", "planned")]
+        and "duid" not in parsed4[0],
+        f"_parse_import_rows, family 4: a row that says family 6 is left out, and the rows are the shape of 1.9.0 (got {parsed4})",
+    )
+
+    # the table: every read and write names the family, an IPv4 subnet id and an IPv6 subnet id being two numberings
+    class EntriesDB(FakeDB):
+        def __init__(self, rows=()):
+            super().__init__()
+            self.rows = list(rows)
+
+        def fetchall(self):
+            return self.rows
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
+
+    for family in (4, 6):
+        edb = EntriesDB([dict(_entry6(), ip="2001:db8:1::5" if family == 6 else "10.0.0.5")])
+        x._jen_db = lambda edb=edb: edb
+        got_entries = x._load_entries("kea", 1, strict=True, **({"family": 6} if family == 6 else {}))
+        check(
+            len(got_entries) == 1
+            and "WHERE subnet_kind=%s AND subnet_id=%s AND family=%s" in edb.sql[0]
+            and edb.statements[0][1] == ("kea", 1, family),
+            f"_load_entries: the read of IPv{family} subnet 1 binds family {family} (got {edb.statements})",
+        )
+    wdb = FakeDB()
+    x._upsert_entry(wdb, "10.0.0.5", "kea", 1, "l", "o", "n", "h", "aa:bb:cc:dd:ee:01", "static")
+    x._upsert_entry(wdb, "2001:db8:1::5", "kea", 1, "l", "o", "n", "h", "", "planned", family=6, duid=D1)
+    x._upsert_entry(wdb, "2001:db8:1::6", "kea", 1, "l", "o", "n", "h", "", "static", family=6, duid="")
+    check(
+        [s[1] for s in wdb.statements]
+        == [
+            ("10.0.0.5", "kea", 1, 4, "l", "o", "n", "h", "aa:bb:cc:dd:ee:01", None, 1, "static"),
+            ("2001:db8:1::5", "kea", 1, 6, "l", "o", "n", "h", "", D1, 0, "planned"),
+            ("2001:db8:1::6", "kea", 1, 6, "l", "o", "n", "h", "", None, 1, "static"),
+        ]
+        and "(ip, subnet_kind, subnet_id, family, label" in wdb.sql[0],
+        f"_upsert_entry: the row's key holds its family (4 unless told), and an IPv6 entry its client's DUID or NULL (got {[s[1] for s in wdb.statements]})",
+    )
+
+    # the page and the API: not there while IPv6 is off in Jen; one answer for a subnet that is not the account's
+    world6 = {"on": False, "can": lambda sid: sid == 10}
+    asked6 = []
+    api6.ipv6_enabled = lambda: world6["on"]
+    api6.can_access_subnet6 = lambda sid: asked6.append(("can6", sid)) or world6["can"](sid)
+    api6.get_accessible_subnet6_map = lambda: {
+        10: {"name": "lan6", "cidr": "2001:db8:1::/64"},
+        30: {"name": "bad", "cidr": "nonsense"},
+    }
+    api6.subnet6_context = lambda subnet6_id, dhcp6_cfg=None: CTX6 if subnet6_id == 10 else None
+    api6.leases6_of_subnet = lambda subnet6_id: (
+        asked6.append(("leases6_of_subnet", subnet6_id)) or [r for r in lease_rows6 if r["subnet_id"] == subnet6_id]
+    )
+    api6.reservations6 = lambda: res_rows6
+    x.jsonify = lambda payload: payload
+
+    def _status_of(call):
+        try:
+            return call()
+        except _Aborted as e:
+            return e.code
+
+    check(x._ipv6_on() is False, "_ipv6_on: Jen's own answer, off")
+    check(
+        _status_of(lambda: x._subnet6_or_404(10)) == 404 and asked6 == [],
+        f"_subnet6_or_404: while IPv6 is off in Jen an IPv6 subnet page is a 404 and nothing is asked (got {asked6})",
+    )
+    check(
+        x._api_family(None) == (4, None)
+        and x._api_family("") == (4, None)
+        and x._api_family("4") == (4, None)
+        and x._api_family(4) == (4, None)
+        and x._api_family("6") == (None, ({"error": "not found"}, 404))
+        and x._api_family("5") == (None, ({"error": "family must be 4 or 6"}, 400))
+        and x._api_family(True) == (None, ({"error": "family must be 4 or 6"}, 400)),
+        "_api_family: absent is 4; anything but 4 or 6 is a 400; 6 while IPv6 is off in Jen is a 404",
+    )
+    world6["on"] = True
+    check(x._api_family("6") == (6, None) and x._api_family(6) == (6, None), "_api_family: 6 while IPv6 is on")
+    subnet6, network6 = x._subnet6_or_404(10)
+    check(
+        subnet6["name"] == "lan6" and network6 == NET6,
+        "_subnet6_or_404: an IPv6 subnet the account may see, with its prefix",
+    )
+    check(
+        [_status_of(lambda sid=sid: x._subnet6_or_404(sid)) for sid in (20, 99, 30)] == [404, 404, 404],
+        "_subnet6_or_404: a subnet that is not this account's, one Jen does not know and one whose prefix does not parse are the same 404",
+    )
+    world6["can"] = lambda sid: True
+    check(
+        _status_of(lambda: x._subnet6_or_404(99)) == 404,
+        "_subnet6_or_404: a subnet Jen does not know is a 404 for an account that sees every subnet",
+    )
+    pdb = EntriesDB([dict(entries6["2001:db8:1::100"], ip="2001:db8:1::100")])
+    x._jen_db = lambda: pdb
+    view6 = x._prefix_view(10, subnet6, network6)
+    check(
+        view6["kea_unavailable"] is False
+        and view6["entries_unavailable"] is False
+        and [(r["ip"], r["status"]) for r in view6["rows"]][-3:]
+        == [("2001:db8:1::100", "conflict"), ("2001:db8:fe00::/56", "reserved"), ("2001:db8:ff00:100::/56", "dynamic")]
+        and pdb.statements[0][1] == ("kea", 10, 6),
+        f"_prefix_view: Kea's leases of the subnet, every reservation and IPAM's IPv6 entries of it, composed (got {[(r['ip'], r['status']) for r in view6['rows']]})",
+    )
+
+    def _kea6_away(subnet6_id):
+        raise RuntimeError("kea-dhcp6 away marker-q285")
+
+    api6.leases6_of_subnet = _kea6_away
+    view6 = x._prefix_view(10, subnet6, network6)
+    check(
+        view6["kea_unavailable"] is True
+        and [(r["ip"], r["status"]) for r in view6["rows"]]
+        == [("2001:db8:1::53", "infrastructure"), ("2001:db8:1::100", "static")],
+        f"_prefix_view: Kea's IPv6 leases not read is said (kea_unavailable), never taken for no lease (got {view6['kea_unavailable']})",
+    )
+    try:
+        x._load_kea6_sets(10, NET6, strict=True)
+        raised6 = None
+    except x._LookupFailed as e:
+        raised6 = str(e)
+    check(
+        bool(raised6) and "marker-q285" not in raised6 and x._load_kea6_sets(10, NET6) == ({}, {}),
+        f"_load_kea6_sets: a caller that decides something gets _LookupFailed, without the exception's text (got {raised6!r})",
+    )
+
+    # the conflict job reads IPv6 only while it is on in Jen
+    world6["on"] = False
+    conflicts_off = x._kea6_conflicts()
+    world6["on"] = True
+    check(
+        conflicts_off[0] == [] and conflicts_off[1] is None,
+        f"_kea6_conflicts: with IPv6 off in Jen the family was not read (unread None), so the job keeps every IPv6 tracking row (got {conflicts_off})",
+    )
+
+    # the templates and the manifest
+    if jinja2 is not None:
+        tpl6 = pathlib.Path(ROOT, "templates", "ipam", "prefix.html").read_text(encoding="utf-8")
+        index6 = pathlib.Path(ROOT, "templates", "ipam", "index.html").read_text(encoding="utf-8")
+        check(
+            "{% for " in tpl6
+            and "hosts()" not in tpl6
+            and "data-confirm" in tpl6
+            and tpl6.count('name="csrf_token"') == len(re.findall(r'<form[^>]*method="POST"', tpl6, re.I)),
+            "prefix.html: every POST form carries the CSRF token, and nothing in it walks a prefix",
+        )
+        check(
+            index6.count("{% if ipv6_enabled and subnets6 %}") == 2 and index6.count('data-ipam-section="ipv6"') == 1,
+            "index.html: the IPv6 prefixes and their style are drawn only while IPv6 is on in Jen and the account sees an IPv6 subnet",
+        )
+    manifest6 = json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
+    versions6 = [m["version"] for m in manifest6["db_migrations"]]
+    check(
+        manifest6["version"] == "1.10.0"
+        and manifest6["requires_jen"] == "7.4.0"
+        and versions6 == list(range(1, 30))
+        and not any(
+            " IF NOT EXISTS" in m["sql"] or " IF EXISTS" in m["sql"]
+            for m in manifest6["db_migrations"]
+            if m["version"] >= 17
+        ),
+        f"manifest: 1.10.0 needs Jen 7.4.0 (it imports the IPv6 names) and adds migrations 17 to 29, plain DDL (got {versions6[-1]})",
+    )
+    by_version6 = {m["version"]: m["sql"] for m in manifest6["db_migrations"]}
+    check(
+        by_version6[17]
+        == "ALTER TABLE ipam_static_entries ADD COLUMN family TINYINT NOT NULL DEFAULT 4 AFTER subnet_id"
+        and by_version6[18] == "ALTER TABLE ipam_static_entries MODIFY COLUMN ip VARCHAR(45) NOT NULL"
+        and "ADD UNIQUE KEY" in by_version6[19]
+        and "DROP INDEX" in by_version6[20],
+        "manifest: every row so far is family 4, and the key with the family is added before the key without it goes",
     )
 
     if failures:
