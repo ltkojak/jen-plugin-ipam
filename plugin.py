@@ -3018,8 +3018,8 @@ def prefix_detail(subnet_id):
     return _prefix_page(subnet_id, subnet, network)
 
 
-def _prefix_page(subnet_id, subnet, network, typed=None):
-    """The prefix page. `typed` is a refused save's form: the page is drawn with the entry form open and everything that was
+def _prefix_page(subnet_id, subnet, network, form=None):
+    """The prefix page. `form` is a refused save's form: the page is drawn with the entry form open and everything that was
     typed still in it (v1.10.1, KV), where a redirect threw it away."""
     view = _prefix_view(subnet_id, subnet, network)
     rows = view["rows"]
@@ -3042,15 +3042,15 @@ def _prefix_page(subnet_id, subnet, network, typed=None):
     edit_status = _designated_status(edit_entry) if edit_entry else "static"
     edit_duid = _duid_text((edit_entry or {}).get("duid") or "")
     typed_ip = edit_ip or ""
-    if typed is not None:
-        canonical = _canon6(typed.get("ip", ""))
+    if form is not None:
+        canonical = _canon6(form.get("ip", ""))
         edit_entry = view["entries"].get(canonical) if canonical else None
         edit_ip = canonical if edit_entry else None
         adding = edit_ip is None
-        typed_ip = str(typed.get("ip", "")).strip()
-        edit_values = {k: str(typed.get(k, "")) for k in ("label", "owner", "hostname", "mac", "notes")}
-        edit_status = typed.get("ipam_status", "static")
-        edit_duid = str(typed.get("duid", ""))
+        typed_ip = str(form.get("ip", "")).strip()
+        edit_values = {k: str(form.get(k, "")) for k in ("label", "owner", "hostname", "mac", "notes")}
+        edit_status = form.get("ipam_status", "static")
+        edit_duid = str(form.get("duid", ""))
 
     return render_template(
         "ipam/prefix.html",
@@ -3175,7 +3175,7 @@ def save_entry6(subnet_id):
 
     def refuse(sentence):
         flash(sentence, "error")
-        return _prefix_page(subnet_id, subnet, network, typed=request.form)
+        return _prefix_page(subnet_id, subnet, network, form=request.form)
 
     raw_ip = request.form.get("ip", "").strip()
     ip = _canon6(raw_ip)
