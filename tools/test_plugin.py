@@ -3274,7 +3274,7 @@ def main():
     manifest6 = json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
     versions6 = [m["version"] for m in manifest6["db_migrations"]]
     check(
-        manifest6["version"] == "1.10.1"
+        manifest6["version"] == "1.10.2"
         and manifest6["requires_jen"] == "7.4.0"
         and versions6 == list(range(1, 30))
         and not any(
@@ -3282,7 +3282,7 @@ def main():
             for m in manifest6["db_migrations"]
             if m["version"] >= 17
         ),
-        f"manifest: 1.10.1 needs Jen 7.4.0 (it imports the IPv6 names) and adds migrations 17 to 29, plain DDL (got {versions6[-1]})",
+        f"manifest: 1.10.2 needs Jen 7.4.0 (it imports the IPv6 names) and adds migrations 17 to 29, plain DDL (got {versions6[-1]})",
     )
     by_version6 = {m["version"]: m["sql"] for m in manifest6["db_migrations"]}
     check(
@@ -3292,6 +3292,48 @@ def main():
         and "ADD UNIQUE KEY" in by_version6[19]
         and "DROP INDEX" in by_version6[20],
         "manifest: every row so far is family 4, and the key with the family is added before the key without it goes",
+    )
+
+    # ── 1.10.2: one client, two interfaces; advice an entry can follow; lines of the file ───────────────────────────
+    y = load_plugin()
+    llt = "000100012b2b2b2b020e7e000041"  # a DUID-LLT of the first (Ethernet) interface
+    wifi = {"entry_status": "planned", "duid": "", "mac": "02:83:5a:00:00:41"}
+    reserved = {"hostname": "nb", "duid": llt, "mac": "", "lease_type": "", "prefix": False}
+    leased = {"hostname": "nb", "duid": llt, "mac": "02:0e:7e:00:00:41", "lease_type": "IA_NA", "prefix": False}
+    check(
+        y._conflict6(wifi, leased, reserved) == ""
+        and y._designation_blocker6(
+            "2001:db8::5", "planned", wifi, {"2001:db8::5": leased}, {"2001:db8::5": reserved}, None
+        )
+        == "",
+        "_conflict6 (ML): the MAC Kea took from the DUID does not make the client's other MAC another client",
+    )
+    other = dict(leased, mac="02:00:00:00:00:99")  # a MAC of another source than the DUID
+    check(
+        y._conflict6(wifi, other, reserved) == "reservation"
+        and y._conflict6({"entry_status": "planned", "duid": "00030001aabbccddeeff", "mac": ""}, leased, reserved)
+        == "reservation",
+        "_conflict6 (ML control): a MAC from another source, or another DUID, is still another client",
+    )
+    flex = {"hostname": "f", "duid": "", "mac": "", "lease_type": "", "prefix": False}
+    nothing = y._designation_blocker6("2001:db8::6", "static", wifi, {}, {"2001:db8::6": flex}, None)
+    bare = dict(leased, duid="0004" + "a" * 32, mac="")
+    duid_only = y._designation_blocker6("2001:db8::7", "static", wifi, {"2001:db8::7": bare}, {}, None)
+    check(
+        "Kea reservation" in nothing
+        and "carries" not in nothing
+        and duid_only.endswith("An entry that carries the lease's own DUID can be.")
+        and y._entry_can_carry(leased) == "DUID or MAC",
+        f"_designation_blocker6 (MM): the advice names only what the holder has (got {nothing!r}; {duid_only!r})",
+    )
+    rows, fields = y._read_csv_rows(
+        _FakeUpload(b'ip,label\n2001:db8::1,"two\r\nlines"\n\nbanana,x\n2001:DB8:0::2,a\n2001:db8::2,b\n')
+    )
+    skips = []
+    y._parse_import_rows(rows, fields, "generic", family=6, skips=skips)
+    check(
+        [line for line, _r, _w in skips] == [5] and [y._LINE in r for r in rows] == [True] * 4,
+        f"_read_csv_rows (MM): a row is numbered by the line of the file it starts on (got {skips})",
     )
 
     if failures:
